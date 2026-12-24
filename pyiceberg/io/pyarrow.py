@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache, singledispatch
+from importlib import import_module
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -169,7 +170,7 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
-from pyiceberg.transforms import IdentityTransform, TruncateTransform
+from pyiceberg.transforms import IdentityTransform, TruncateTransform, VoidTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
 from pyiceberg.types import (
     DEFAULT_GEOMETRY_CRS,
@@ -1287,9 +1288,10 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_decryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        helper_name = "create_decryption_properties"
+        create_decryption_properties = getattr(encryption, helper_name)
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
     metadata = StandardKeyMetadata.from_bytes(key_metadata)
@@ -1301,9 +1303,10 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
         return None
 
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_encryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        helper_name = "create_encryption_properties"
+        create_encryption_properties = getattr(encryption, helper_name)
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
     # Java does not store the AAD prefix in the file, readers take it from key metadata
@@ -1892,10 +1895,11 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
 
 
 # The result type depends on the kind of node that is visited
-class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
-    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
+class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
+    """Rebuild an Arrow schema or type, replacing each primitive type with what ``primitive`` returns.
 
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding, except that
+    dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
     """
 
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
@@ -1923,6 +1927,10 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
             keys_sorted=map_type.keys_sorted,
         )
 
+
+class _ConvertViewTypes(_ConvertPrimitiveTypes):
+    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary."""
+
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if pa.types.is_string_view(primitive):
             return pa.large_string()
@@ -1932,17 +1940,20 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
 
 
 def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
-    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type."""
+    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type.
+
+    Indices narrower than 32 bits are widened to int32. A partition or a Parquet row group can combine the dictionaries
+    of several chunks, whose union the narrower type may not address, and PyArrow reads the file back with the index
+    type it stores.
+    """
     if isinstance(original, pa.DictionaryType):
-        return pa.dictionary(original.index_type, cast(Any, result), ordered=original.ordered)
+        index_type = pa.int32() if original.index_type.bit_width < 32 else original.index_type
+        return pa.dictionary(index_type, cast(Any, result), ordered=original.ordered)
     return result
 
 
-class _ConvertToStorageTypes(_ConvertViewTypes):
-    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
-
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
-    """
+class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types."""
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if isinstance(primitive, pa.BaseExtensionType):
@@ -3368,8 +3379,7 @@ def data_file_statistics_from_parquet_metadata(
             statistics = column.statistics
             if statistics is not None:
                 try:
-                    # pyarrow-stubs 20.x does not declare Statistics.has_null_count
-                    has_null_count: bool = statistics.has_null_count  # ty: ignore[missing-attribute]
+                    has_null_count = bool(getattr(statistics, "has_null_count", False))
                     if has_null_count and statistics.null_count is not None:
                         null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
@@ -3403,6 +3413,16 @@ def data_file_statistics_from_parquet_metadata(
                             if statistics.max_raw is not None
                             else None
                         )
+                    elif isinstance(
+                        stats_col.iceberg_type,
+                        (DateType, TimeType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType),
+                    ):
+                        # Read the stored days or time units: Python's date and datetime only hold years 1 to 9999.
+                        # TIMESTAMP(MILLIS) files from add_files get their bounds in micros, the unit a scan returns.
+                        scale = 1_000 if json.loads(statistics.logical_type.to_json()).get("timeUnit") == "milliseconds" else 1
+                        min_raw, max_raw = statistics.min_raw, statistics.max_raw
+                        col_aggs[field_id].update_min(min_raw * scale if min_raw is not None else None)
+                        col_aggs[field_id].update_max(max_raw * scale if max_raw is not None else None)
                     else:
                         col_aggs[field_id].update_min(statistics.min)
                         col_aggs[field_id].update_max(statistics.max)
@@ -3894,8 +3914,9 @@ def _dataframe_to_data_files(
     # Cast view types to large_string and large_binary. PyArrow cannot yet
     # filter on view types or combine them with the string and binary columns
     # of other data files, so a table written with them could not be scanned
-    # with a filter or deleted from. This cast can be removed once PyArrow
-    # supports both.
+    # with a filter or deleted from. The view types can be kept once PyArrow
+    # supports both. The cast also widens dictionary indices narrower than
+    # 32 bits, see _keep_dictionary.
     arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
     if arrow_schema != df.schema:
         df = df.cast(arrow_schema)
@@ -3984,6 +4005,10 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
         partition_fields.append(name)
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
+        if isinstance(partition.transform, VoidTransform):
+            # Always null, and the source column may have been dropped from the schema
+            arrow_table = arrow_table.append_column(name, pa.nulls(len(arrow_table)))
+            continue
         source_field = schema.find_field(partition.source_id)
         field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(cast(pa.Array, field_array))
