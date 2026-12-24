@@ -295,6 +295,11 @@ extra-paths = ["vendor"]
 # griffe and mkdocs_gen_files are only installed with the docs dependency group
 allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
 
+[tool.ty.rules]
+# Warnings by default, which --exit-zero-on-warning would let through
+unused-type-ignore-comment = "error"
+redundant-cast = "error"
+
 [tool.coverage.run]
 source = ['pyiceberg/']
 # Measure pytest-xdist workers
